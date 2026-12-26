@@ -1,0 +1,5 @@
+assets/
+.agents/
+skills-lock.json
+*.docx
+*.log

@@ -1,0 +1,161 @@
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { Check, Copy, ExternalLink, RotateCw } from 'lucide-react';
+import { PROFILE } from '../data/portfolio';
+import { CodeToUiWipe } from './CodeToUiWipe';
+
+const LanyardCanvas = lazy(() => import('./LanyardCanvas'));
+
+const CODE_SNIPPET = `export const contact = {
+  email: "${PROFILE.email}",
+  linkedin: "${PROFILE.linkedinUrl}",
+  github: "${PROFILE.githubUrl}"
+};`;
+
+export function ContactLanyard() {
+  const [copied, setCopied] = useState(false);
+  const [flipped, setFlipped] = useState(false);
+  const [resetSignal, setResetSignal] = useState(0);
+  const [load3D, setLoad3D] = useState(false);
+  const stageRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setLoad3D(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '250px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
+  const copyEmail = async () => {
+    try {
+      await navigator.clipboard.writeText(PROFILE.email);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  return (
+    <CodeToUiWipe
+      id="contact"
+      codeFile="contact.ts"
+      codeSnippet={CODE_SNIPPET}
+      uiBgClass="bg-[#050505] text-[#e8e8e8]"
+    >
+      <div className="mx-auto max-w-6xl px-5 pb-20 pt-20 sm:px-8 sm:pt-24 lg:px-12">
+        <h2 className="mb-10 text-[clamp(2.2rem,6vw,4.5rem)] font-extrabold leading-[0.95] tracking-[-0.04em] text-[#fafaf7]">
+          Contact
+        </h2>
+
+        {/* Aligned top-to-top with the email box */}
+        <div className="grid items-start gap-8 lg:grid-cols-[0.88fr_1.12fr] lg:gap-10">
+          <div className="space-y-5">
+            <div className="border border-[rgba(232,232,232,0.28)] bg-[#0c0c0c] p-6 sm:p-7">
+              <p className="text-xs text-[#b8b8b8]">Email</p>
+              <a
+                href={`mailto:${PROFILE.email}`}
+                className="mt-2 block break-all text-lg font-extrabold text-[#ffe66d] hover:underline sm:text-xl"
+              >
+                {PROFILE.email}
+              </a>
+              <div className="mt-5 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={copyEmail}
+                  className="hero-action-btn inline-flex cursor-pointer items-center gap-2 bg-[#ff5c39] px-4 py-2.5 text-xs font-extrabold text-[#fafaf7]"
+                >
+                  {copied ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+                  {copied ? 'Copied' : 'Copy email'}
+                </button>
+                <a
+                  href={`mailto:${PROFILE.email}`}
+                  className="hero-action-btn inline-flex items-center border border-[#5ee7ff] px-4 py-2.5 text-xs font-extrabold text-[#5ee7ff] hover:bg-[#5ee7ff] hover:text-[#050505]"
+                >
+                  Send email
+                </a>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <a
+                href={PROFILE.linkedinUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="hero-action-btn flex items-center justify-between border border-[rgba(232,232,232,0.25)] px-4 py-3.5 text-sm font-extrabold text-[#ff6ac1] hover:border-[#ff6ac1]"
+              >
+                <span>LinkedIn</span>
+                <ExternalLink className="h-4 w-4" aria-hidden="true" />
+              </a>
+              <a
+                href={PROFILE.githubUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="hero-action-btn flex items-center justify-between border border-[rgba(232,232,232,0.25)] px-4 py-3.5 text-sm font-extrabold text-[#5ee7ff] hover:border-[#5ee7ff]"
+              >
+                <span>GitHub</span>
+                <ExternalLink className="h-4 w-4" aria-hidden="true" />
+              </a>
+            </div>
+
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                onClick={() => setFlipped((f) => !f)}
+                className="hero-action-btn inline-flex cursor-pointer items-center gap-2 border border-[#e8e8e8]/30 px-4 py-2 text-xs font-extrabold text-[#e8e8e8]"
+              >
+                <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                {flipped ? 'Show front' : 'Flip ID card'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setResetSignal((n) => n + 1)}
+                className="hero-action-btn cursor-pointer border border-[#e8e8e8]/20 px-4 py-2 text-xs text-[#b8b8b8] hover:text-[#e8e8e8]"
+              >
+                Reset swing
+              </button>
+            </div>
+          </div>
+
+          {/* Larger crisp 3D ID Card stage aligned straight with the email box top */}
+          <div
+            ref={stageRef}
+            className="relative h-[500px] w-full overflow-hidden border border-[rgba(232,232,232,0.25)] bg-[#0c0c0c] sm:h-[580px]"
+            aria-label="3D swinging ID card on lanyard"
+          >
+            {load3D ? (
+              <Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center text-xs text-[#b8b8b8]">
+                    Loading 3D ID card...
+                  </div>
+                }
+              >
+                <LanyardCanvas
+                  flipped={flipped}
+                  onToggleFlip={() => setFlipped((f) => !f)}
+                  resetSignal={resetSignal}
+                />
+              </Suspense>
+            ) : (
+              <div className="flex h-full items-center justify-center text-xs text-[#b8b8b8]">
+                3D ID card
+              </div>
+            )}
+            <span className="pointer-events-none absolute bottom-3 left-3 text-[11px] text-[#b8b8b8]">
+              Drag to swing · Click to flip
+            </span>
+          </div>
+        </div>
+      </div>
+    </CodeToUiWipe>
+  );
+}
