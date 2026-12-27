@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { Check, Copy, ExternalLink, RotateCw } from 'lucide-react';
+import { Check, Copy, ExternalLink, RotateCw, Smartphone } from 'lucide-react';
 import { PROFILE } from '../data/portfolio';
 import { CodeToUiWipe } from './CodeToUiWipe';
 
@@ -11,27 +11,86 @@ const CODE_SNIPPET = `export const contact = {
   github: "${PROFILE.githubUrl}"
 };`;
 
+interface IOSDeviceOrientationEvent extends DeviceOrientationEvent {
+  requestPermission?: () => Promise<'granted' | 'denied'>;
+}
+
 export function ContactLanyard() {
   const [copied, setCopied] = useState(false);
   const [flipped, setFlipped] = useState(false);
   const [resetSignal, setResetSignal] = useState(0);
   const [load3D, setLoad3D] = useState(false);
+  const [inView, setInView] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(false);
+  const [tiltState, setTiltState] = useState<'idle' | 'needs-permission' | 'active' | 'denied'>(
+    'idle'
+  );
   const stageRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReducedMotion(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // Detect iOS permission requirement vs direct support (disabled for reduced motion)
+  useEffect(() => {
+    if (reducedMotion || typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) {
+      setTiltState('idle');
+      return;
+    }
+    const ctor = window.DeviceOrientationEvent as unknown as IOSDeviceOrientationEvent;
+    if (typeof ctor.requestPermission === 'function') {
+      setTiltState('needs-permission');
+    } else {
+      setTiltState('active');
+    }
+  }, [reducedMotion]);
+
+  const requestTiltPermission = async () => {
+    try {
+      const ctor = window.DeviceOrientationEvent as unknown as IOSDeviceOrientationEvent;
+      if (typeof ctor?.requestPermission === 'function') {
+        const res = await ctor.requestPermission();
+        setTiltState(res === 'granted' ? 'active' : 'denied');
+      } else {
+        setTiltState('active');
+      }
+    } catch {
+      setTiltState('denied');
+    }
+  };
+
+  // Lazy-load near Contact + pause Rapier physics when off-screen
+  useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-    const obs = new IntersectionObserver(
+
+    const loadObs = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
           setLoad3D(true);
-          obs.disconnect();
+          loadObs.disconnect();
         }
       },
       { rootMargin: '250px' }
     );
-    obs.observe(el);
-    return () => obs.disconnect();
+    loadObs.observe(el);
+
+    const viewObs = new IntersectionObserver(
+      (entries) => {
+        setInView(entries.some((e) => e.isIntersecting));
+      },
+      { threshold: 0.02 }
+    );
+    viewObs.observe(el);
+
+    return () => {
+      loadObs.disconnect();
+      viewObs.disconnect();
+    };
   }, []);
 
   const copyEmail = async () => {
@@ -52,7 +111,7 @@ export function ContactLanyard() {
       uiBgClass="bg-[#050505] text-[#e8e8e8]"
     >
       <div className="relative overflow-hidden">
-        {/* Left column sits above canvas with pointer-events-none on the wrapper so right side stays 100% draggable */}
+        {/* Left column sits above canvas with pointer-events-none on wrapper so right side stays draggable */}
         <div className="pointer-events-none relative z-10 mx-auto max-w-6xl px-5 pb-6 pt-20 sm:px-8 sm:pt-24 lg:min-h-[780px] lg:px-12 lg:pb-24">
           <h2 className="mb-10 text-[clamp(2.2rem,6vw,4.5rem)] font-extrabold leading-[0.95] tracking-[-0.04em] text-[#fafaf7]">
             Contact
@@ -73,7 +132,11 @@ export function ContactLanyard() {
                   onClick={copyEmail}
                   className="hero-action-btn inline-flex cursor-pointer items-center gap-2 bg-[#ff5c39] px-4 py-2.5 text-xs font-extrabold text-[#fafaf7]"
                 >
-                  {copied ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+                  {copied ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
                   {copied ? 'Copied' : 'Copy email'}
                 </button>
                 <a
@@ -122,11 +185,21 @@ export function ContactLanyard() {
               >
                 Reset swing
               </button>
+              {tiltState === 'needs-permission' && !reducedMotion && (
+                <button
+                  type="button"
+                  onClick={requestTiltPermission}
+                  className="hero-action-btn inline-flex cursor-pointer items-center gap-2 border border-[#5b3df5] bg-[#050505] px-4 py-2 text-xs font-extrabold text-[#c8bcff] hover:bg-[#5b3df5] hover:text-[#fafaf7]"
+                >
+                  <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+                  Enable tilt
+                </button>
+              )}
             </div>
           </div>
         </div>
 
-        {/* Transparent borderless canvas covering the entire right side on desktop (below controls on mobile) */}
+        {/* Transparent borderless canvas covering the entire right side on desktop */}
         <div
           ref={stageRef}
           className="relative h-[540px] w-full lg:absolute lg:inset-y-0 lg:left-[40%] lg:right-0 lg:z-0 lg:h-auto lg:w-auto"
@@ -144,6 +217,9 @@ export function ContactLanyard() {
                 flipped={flipped}
                 onToggleFlip={() => setFlipped((f) => !f)}
                 resetSignal={resetSignal}
+                inView={inView}
+                tiltEnabled={tiltState === 'active'}
+                reducedMotion={reducedMotion}
               />
             </Suspense>
           ) : (
@@ -151,7 +227,7 @@ export function ContactLanyard() {
               3D ID card
             </div>
           )}
-          <span className="pointer-events-none absolute bottom-5 right-6 text-[11px] text-[#b8b8b8]/75 lg:bottom-8 lg:right-12">
+          <span className="pointer-events-none absolute bottom-1 right-5 text-[11px] text-[#b8b8b8]/75 lg:bottom-8 lg:right-12">
             Drag to swing · Click to flip
           </span>
         </div>
