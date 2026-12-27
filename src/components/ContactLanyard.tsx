@@ -128,8 +128,8 @@ export function ContactLanyard() {
           {/* Larger crisp 3D ID Card stage aligned straight with the email box top */}
           <div
             ref={stageRef}
-            className="relative h-[500px] w-full overflow-hidden border border-[rgba(232,232,232,0.25)] bg-[#0c0c0c] sm:h-[580px]"
-            aria-label="3D swinging ID card on lanyard"
+            className="relative h-[560px] w-full overflow-hidden border border-[rgba(232,232,232,0.25)] bg-[#0c0c0c] sm:h-[740px]"
+            aria-label="3D swinging ID card on elastic lanyard"
           >
             {load3D ? (
               <Suspense
