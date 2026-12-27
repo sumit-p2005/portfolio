@@ -22,9 +22,7 @@ export function ContactLanyard() {
   const [load3D, setLoad3D] = useState(false);
   const [inView, setInView] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
-  const [tiltState, setTiltState] = useState<'idle' | 'needs-permission' | 'active' | 'denied'>(
-    'idle'
-  );
+  const [tiltState, setTiltState] = useState<'unavailable' | 'off' | 'active' | 'denied'>('off');
   const stageRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -35,17 +33,12 @@ export function ContactLanyard() {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  // Detect iOS permission requirement vs direct support (disabled for reduced motion)
+  // Keep tilt strictly OFF until the user taps "Enable tilt"
   useEffect(() => {
     if (reducedMotion || typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) {
-      setTiltState('idle');
-      return;
-    }
-    const ctor = window.DeviceOrientationEvent as unknown as IOSDeviceOrientationEvent;
-    if (typeof ctor.requestPermission === 'function') {
-      setTiltState('needs-permission');
+      setTiltState('unavailable');
     } else {
-      setTiltState('active');
+      setTiltState((cur) => (cur === 'active' || cur === 'denied' ? cur : 'off'));
     }
   }, [reducedMotion]);
 
@@ -185,7 +178,7 @@ export function ContactLanyard() {
               >
                 Reset swing
               </button>
-              {tiltState === 'needs-permission' && !reducedMotion && (
+              {tiltState === 'off' && !reducedMotion && (
                 <button
                   type="button"
                   onClick={requestTiltPermission}
@@ -220,6 +213,14 @@ export function ContactLanyard() {
                 inView={inView}
                 tiltEnabled={tiltState === 'active'}
                 reducedMotion={reducedMotion}
+                onTelemetry={(speed, angSpeed, sleeping, dist) => {
+                  const el = stageRef.current;
+                  if (!el) return;
+                  el.dataset.speed = speed.toFixed(4);
+                  el.dataset.angspeed = angSpeed.toFixed(4);
+                  el.dataset.sleeping = String(sleeping);
+                  el.dataset.dist = dist.toFixed(3);
+                }}
               />
             </Suspense>
           ) : (

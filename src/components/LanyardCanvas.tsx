@@ -1,14 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, extend, useFrame, useThree } from '@react-three/fiber';
 import {
-  BallCollider,
   CuboidCollider,
   Physics,
   RapierRigidBody,
   RigidBody,
   useBeforePhysicsStep,
   useRopeJoint,
-  useSphericalJoint,
 } from '@react-three/rapier';
 import { MeshLineGeometry, MeshLineMaterial } from 'meshline';
 import * as THREE from 'three';
@@ -17,57 +15,66 @@ import { PROFILE } from '../data/portfolio';
 extend({ MeshLineGeometry, MeshLineMaterial });
 
 /**
- * Single tuning config for the Rapier + MeshLine ID card simulation.
+ * Single tuning config for the simplified, rock-solid single-element ID card physics.
+ * - Fixed 1/120s timestep with clamped frame gaps
+ * - Pull-only elastic impulse scaled by fixed timestep (never pushes)
+ * - No free-moving middle bodies that can kink
+ * - Zero idle sway; bodies sleep cleanly at exact 0 speed
  */
 export const LANYARD_CONFIG = {
   // Physics solver
   gravity: -30,
-  damping: 1.8, // linear & angular damping on dynamic bodies
-  timeStep: 1 / 60, // fixed timestep with interpolation enabled
-
-  // Strap geometry & elastic limits
-  segmentRest: 1.05, // 3 segments -> 3.15 resting total (~185px visible), 1.8x -> 5.67 (~365px visible)
-  maxStretch: 1.8, // hard rope limit at 1.8x resting length per segment
-  springStiffness: 26, // softer rubber spring-damper forces (pre-loaded for 0 rest sag!)
-  springDamping: 2.2, // lively 2-3 bounce decay
-  rubberProgressive: 2.4, // pull gets gradually harder as stretch nears 1.8x
-  curveSamples: 36,
-  baseLineWidth: 0.62,
-  minWidthFactor: 0.6, // band thins down to ~60% width at 1.8x stretch
-  thinExponent: 0.87, // 1 / 1.8^0.87 ≈ 0.60
-
-  // Body masses (exact so pre-loaded rest tension gives zero gravity sag)
-  chainMass: 0.15,
+  timeStep: 1 / 120,
+  maxFrameDt: 0.05,
+  linearDamping: 1.5,
+  angularDamping: 2.5,
   cardMass: 1.6,
 
-  // Card dimensions (~40% larger than original 2.76 × 4.12)
+  // Single stretchy band between fixed anchor and card clip
+  unloadedRestLength: 1.95, // unloaded spring rest length
+  springStiffness: 44, // pull-only Hookean stiffness (k)
+  dampingRatio: 0.35, // zeta ≈ 0.35 along the band
+  lateralAirDrag: 2.0, // flat-card air drag so wide sideways flicks settle cleanly <= 3s
+  maxStretchRatio: 1.8, // hard rope limit relative to loaded resting length
+  rubberProgressive: 1.6, // smooth progressive pull hardening while dragging
+
+  // Band visuals (MeshLine)
+  curveSamples: 32,
+  baseLineWidth: 0.58,
+  minWidthFactor: 0.6, // thins smoothly down to 60% width at full stretch
+  thinExponent: 0.87,
+
+  // Card dimensions (~40% larger than original)
   cardWidth: 3.6,
   cardHeight: 5.4,
   cardThick: 0.1,
   clipHeight: 0.28,
-  cardAttachY: 2.82, // spherical joint anchor in card local space
+  cardAttachY: 2.82, // clip attachment point in card local space
 
-  // Throw & orientation safety caps
-  maxThrowSpeed: 10.5, // world units / s
-  maxThrowSpin: 5.0, // rad / s
-  selfRightStrength: 3.2, // soft torque aligning card toward front/back face
-  flipTorqueGain: 7.5,
-  idleSwayForce: 0.45,
+  // Velocity caps & clean rest sleep
+  maxLinSpeed: 10.0, // world units / s
+  maxAngSpeed: 4.5, // rad / s
+  sleepLinThreshold: 0.22,
+  sleepAngThreshold: 0.18,
+  sleepDistThreshold: 0.18,
+  sleepHoldSeconds: 0.18,
 
-  // Smooth render lerp for intermediate chain bodies (anti-jitter)
-  lerpMinSpeed: 12,
-  lerpMaxSpeed: 48,
-
-  // Phone tilt (deviceorientation)
+  // Phone tilt (OFF until user taps Enable tilt; ignores < 3° jitter)
   tiltMaxDeg: 35,
+  tiltDeadzoneDeg: 3,
   tiltSmooth: 6.5,
-  tiltWakeEpsilon: 0.15,
 } as const;
 
 const TEX_W = 1280;
 const TEX_H = 1920;
-const REST_TOTAL = LANYARD_CONFIG.segmentRest * 3;
-const SEG_MAX = LANYARD_CONFIG.segmentRest * LANYARD_CONFIG.maxStretch;
+const LOADED_REST_LENGTH =
+  LANYARD_CONFIG.unloadedRestLength +
+  (LANYARD_CONFIG.cardMass * Math.abs(LANYARD_CONFIG.gravity)) / LANYARD_CONFIG.springStiffness;
+const MAX_ROPE_LENGTH = LOADED_REST_LENGTH * LANYARD_CONFIG.maxStretchRatio;
+const BAND_DAMPING =
+  LANYARD_CONFIG.dampingRatio *
+  2 *
+  Math.sqrt(LANYARD_CONFIG.springStiffness * LANYARD_CONFIG.cardMass);
 
 export interface LanyardCanvasProps {
   flipped: boolean;
@@ -76,9 +83,10 @@ export interface LanyardCanvasProps {
   inView: boolean;
   tiltEnabled: boolean;
   reducedMotion: boolean;
+  onTelemetry?: (speed: number, angSpeed: number, sleeping: boolean, dist: number) => void;
 }
 
-/** Procedural violet + coral woven band texture with visible hash marks that elongate on stretch */
+/** Procedural violet + coral woven band texture with crisp ticks that elongate on stretch */
 function makeStrapTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 256;
@@ -88,25 +96,22 @@ function makeStrapTexture(): THREE.CanvasTexture {
   ctx.fillStyle = '#5b3df5';
   ctx.fillRect(0, 0, c.width, c.height);
 
-  // MeshLine maps U along the length and V across the width!
-  // Crisp woven tick marks so pattern elongation is unmistakably visible as the band stretches.
+  // MeshLine maps U along length and V across width
   ctx.fillStyle = 'rgba(255,255,255,0.22)';
   for (let x = 0; x < c.width; x += 32) {
     ctx.fillRect(x, 6, 4, 18);
     ctx.fillRect(x, c.height - 24, 4, 18);
   }
-  ctx.fillStyle = 'rgba(5,5,5,0.24)';
+  ctx.fillStyle = 'rgba(5,5,5,0.22)';
   for (let x = 16; x < c.width; x += 32) {
     ctx.fillRect(x, 0, 3, c.height);
   }
-
-  // Subtle lengthwise sheen lines
   ctx.fillStyle = 'rgba(255,255,255,0.08)';
   for (let y = 0; y < c.height; y += 16) {
     ctx.fillRect(0, y, c.width, 2);
   }
 
-  // Continuous coral center stripe running along the full length of the band
+  // Continuous coral center stripe running lengthwise
   ctx.fillStyle = '#ff5c39';
   ctx.fillRect(0, c.height * 0.38, c.width, c.height * 0.24);
 
@@ -118,7 +123,7 @@ function makeStrapTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** Crisp 1280×1920 front card texture (original photo, readable small text) */
+/** Crisp 1280×1920 front card texture */
 function makeFrontTextureCanvas(img: HTMLImageElement | null) {
   const c = document.createElement('canvas');
   c.width = TEX_W;
@@ -135,7 +140,6 @@ function makeFrontTextureCanvas(img: HTMLImageElement | null) {
   ctx.fillStyle = '#ff5c39';
   ctx.fillRect(0, 240, TEX_W, 18);
 
-  // Lanyard slot cutout
   ctx.fillStyle = '#fafaf7';
   ctx.fillRect(TEX_W / 2 - 114, 56, 228, 36);
 
@@ -144,7 +148,6 @@ function makeFrontTextureCanvas(img: HTMLImageElement | null) {
   ctx.textAlign = 'center';
   ctx.fillText('LPU · B.TECH CSE', TEX_W / 2, 192);
 
-  // Violet portrait frame
   const bx = 152;
   const by = 336;
   const bw = TEX_W - 304;
@@ -233,14 +236,6 @@ function makeBackTextureCanvas() {
   return c;
 }
 
-interface BandProps {
-  flipped: boolean;
-  onToggleFlip: () => void;
-  resetSignal: number;
-  reducedMotion: boolean;
-  wakeSignalRef: React.MutableRefObject<number>;
-}
-
 function normalizeAngle(a: number) {
   let out = a;
   while (out > Math.PI) out -= Math.PI * 2;
@@ -248,16 +243,26 @@ function normalizeAngle(a: number) {
   return out;
 }
 
-function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef }: BandProps) {
+interface BandProps {
+  flipped: boolean;
+  onToggleFlip: () => void;
+  resetSignal: number;
+  reducedMotion: boolean;
+  wakeSignalRef: React.MutableRefObject<number>;
+  onTelemetry?: (speed: number, angSpeed: number, sleeping: boolean, dist: number) => void;
+}
+
+function SingleElasticLanyard({
+  flipped,
+  onToggleFlip,
+  resetSignal,
+  reducedMotion,
+  wakeSignalRef,
+  onTelemetry,
+}: BandProps) {
   const { gl, camera, viewport, size } = useThree();
-
   const fixed = useRef<RapierRigidBody>(null);
-  const j1 = useRef<RapierRigidBody>(null);
-  const j2 = useRef<RapierRigidBody>(null);
-  const j3 = useRef<RapierRigidBody>(null);
   const card = useRef<RapierRigidBody>(null);
-  const bandMeshRef = useRef<THREE.Mesh<MeshLineGeometry, MeshLineMaterial>>(null);
-
   const [dragged, setDragged] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [assets, setAssets] = useState<{ img: HTMLImageElement | null; ready: boolean }>({
@@ -265,70 +270,77 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
     ready: false,
   });
 
-  // Hidden anchor positioned cleanly above the top edge of the Contact canvas
-  const anchorY = camera.position.y + viewport.height / 2 + 0.55;
+  // Fixed anchor hidden cleanly above the top edge of the Contact canvas
+  const anchorY = camera.position.y + viewport.height / 2 + 0.5;
+  const restCardY = anchorY - LOADED_REST_LENGTH - LANYARD_CONFIG.cardAttachY;
 
-  // Scratch vectors (zero per-frame GC)
   const math = useMemo(
     () => ({
-      v0: new THREE.Vector3(),
-      v1: new THREE.Vector3(),
-      v2: new THREE.Vector3(),
-      v3: new THREE.Vector3(),
-      rayVec: new THREE.Vector3(),
-      rayDir: new THREE.Vector3(),
+      anchor: new THREE.Vector3(0, anchorY, 0),
+      clipOff: new THREE.Vector3(0, LANYARD_CONFIG.cardAttachY, 0),
+      clipWorld: new THREE.Vector3(),
+      cardPos: new THREE.Vector3(),
+      d: new THREE.Vector3(),
+      n: new THREE.Vector3(),
+      vCenter: new THREE.Vector3(),
+      angVel: new THREE.Vector3(),
+      vClip: new THREE.Vector3(),
+      rCross: new THREE.Vector3(),
+      imp: new THREE.Vector3(),
+      ctrl1: new THREE.Vector3(),
+      ctrl2: new THREE.Vector3(),
+      quat: new THREE.Quaternion(),
+      euler: new THREE.Euler(0, 0, 0, 'YXZ'),
       hit: new THREE.Vector3(),
       dragPlane: new THREE.Plane(new THREE.Vector3(0, 0, 1), 0),
       raycaster: new THREE.Raycaster(),
       ndc: new THREE.Vector2(),
-      quat: new THREE.Quaternion(),
-      euler: new THREE.Euler(0, 0, 0, 'YXZ'),
       grabOffset: new THREE.Vector3(),
       lastTarget: new THREE.Vector3(),
       estVel: new THREE.Vector3(),
-      lerped1: new THREE.Vector3(0, anchorY - LANYARD_CONFIG.segmentRest, 0),
-      lerped2: new THREE.Vector3(0, anchorY - LANYARD_CONFIG.segmentRest * 2, 0),
       curve: new THREE.CatmullRomCurve3(
         [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()],
         false,
         'chordal'
       ),
-      lastWakeSeen: 0,
       moved: false,
       startClientX: 0,
       startClientY: 0,
       pendingThrow: false,
       throwVel: new THREE.Vector3(),
-      lastTime: 0,
-      simTime: 0,
+      flipActive: false,
+      stillTimer: 0,
+      lastWakeSeen: 0,
+      lastTelTime: 0,
+      elapsed: 0,
+      initializedRest: false,
     }),
     []
   );
+  math.anchor.set(0, anchorY, 0);
 
-  // MeshLine objects created once and reused cleanly
   const lineGeo = useMemo(() => new MeshLineGeometry(), []);
   const strapTex = useMemo(() => makeStrapTexture(), []);
   const maxAniso = useMemo(() => gl.capabilities.getMaxAnisotropy(), [gl]);
-
-  const lineMat = useMemo(() => {
-    const m = new MeshLineMaterial({
-      resolution: new THREE.Vector2(Math.max(1, size.width), Math.max(1, size.height)),
-      lineWidth: LANYARD_CONFIG.baseLineWidth,
-      sizeAttenuation: 1,
-      useMap: 1,
-      map: strapTex,
-      repeat: new THREE.Vector2(3, 1),
-      color: '#ffffff',
-      opacity: 1,
-    });
-    return m;
-  }, [strapTex]);
+  const lineMat = useMemo(
+    () =>
+      new MeshLineMaterial({
+        resolution: new THREE.Vector2(Math.max(1, size.width), Math.max(1, size.height)),
+        lineWidth: LANYARD_CONFIG.baseLineWidth,
+        sizeAttenuation: 1,
+        useMap: 1,
+        map: strapTex,
+        repeat: new THREE.Vector2(3, 1),
+        color: '#ffffff',
+        opacity: 1,
+      }),
+    [strapTex]
+  );
 
   useEffect(() => {
     lineMat.resolution.set(Math.max(1, size.width), Math.max(1, size.height));
   }, [lineMat, size.width, size.height]);
 
-  // Load BOTH fonts and original photo before rendering 1280×1920 textures
   useEffect(() => {
     let active = true;
     const imgPromise = new Promise<HTMLImageElement | null>((resolve) => {
@@ -356,7 +368,6 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
     Promise.all([imgPromise, fontsPromise]).then(([img]) => {
       if (active) setAssets({ img, ready: true });
     });
-
     return () => {
       active = false;
     };
@@ -398,155 +409,149 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
     };
   }, [lineGeo, lineMat, strapTex, frontTex, backTex]);
 
-  // Chain: fixed -> j1 -> j2 -> j3 (hard rope cap at 1.8x rest per segment, custom spring-damper forces below)
-  // Card hangs on a spherical joint so it swings and twists freely.
-  useRopeJoint(fixed, j1, [[0, 0, 0], [0, 0, 0], SEG_MAX]);
-  useRopeJoint(j1, j2, [[0, 0, 0], [0, 0, 0], SEG_MAX]);
-  useRopeJoint(j2, j3, [[0, 0, 0], [0, 0, 0], SEG_MAX]);
+  // Safety hard rope cap at 1.8x loaded resting length directly from fixed anchor to card clip
+  useRopeJoint(fixed, card, [[0, 0, 0], [0, LANYARD_CONFIG.cardAttachY, 0], MAX_ROPE_LENGTH]);
 
-  useSphericalJoint(j3, card, [
-    [0, 0, 0],
-    [0, LANYARD_CONFIG.cardAttachY, 0],
-  ]);
-
-  // Pre-loaded progressive rubber spring-damper forces applied each exact Rapier physics step:
-  // - Holds card at exact resting length with ZERO gravity pre-sag
-  // - Pull builds gradually harder as each segment stretches toward 1.8x
-  // - Snaps back cleanly with 2-3 lively bounces on release
-  useBeforePhysicsStep(() => {
-    if (reducedMotion || !fixed.current || !j1.current || !j2.current || !j3.current) return;
-
-    const bodies = [fixed.current, j1.current, j2.current, j3.current];
-    const isDynamic = [false, true, true, true];
-    const gMag = Math.abs(LANYARD_CONFIG.gravity);
-    const segRest = LANYARD_CONFIG.segmentRest;
-    const maxSegStretch = segRest * (LANYARD_CONFIG.maxStretch - 1);
-
-    // Clear accumulated user forces before applying fresh step forces
-    for (let i = 1; i < bodies.length; i++) {
-      bodies[i].resetForces(false);
-    }
-
-    // Exact static weight supported by each segment (from bottom up)
-    const loadMasses = [
-      LANYARD_CONFIG.chainMass * 3 + LANYARD_CONFIG.cardMass, // fixed -> j1
-      LANYARD_CONFIG.chainMass * 2 + LANYARD_CONFIG.cardMass, // j1 -> j2
-      LANYARD_CONFIG.chainMass * 1 + LANYARD_CONFIG.cardMass, // j2 -> j3
-    ];
-
-    for (let i = 0; i < 3; i++) {
-      const a = bodies[i];
-      const b = bodies[i + 1];
-      const pa = a.translation();
-      const pb = b.translation();
-      const va = a.linvel();
-      const vb = b.linvel();
-
-      const dx = pb.x - pa.x;
-      const dy = pb.y - pa.y;
-      const dz = pb.z - pa.z;
-      const dist = Math.hypot(dx, dy, dz) || 1e-5;
-      const nx = dx / dist;
-      const ny = dy / dist;
-      const nz = dz / dist;
-
-      // Slack segment: gentle zero tension so band curves & sags freely
-      const stretch = dist - segRest;
-      const relVx = vb.x - va.x;
-      const relVy = vb.y - va.y;
-      const relVz = vb.z - va.z;
-      const relVAlong = relVx * nx + relVy * ny + relVz * nz;
-
-      let forceMag = 0;
-      if (stretch >= -0.04) {
-        // Preload holds the exact resting weight at stretch = 0 (zero rest sag!)
-        const preload = loadMasses[i] * gMag;
-        const posStretch = Math.max(0, stretch);
-        const norm = Math.min(1.5, posStretch / maxSegStretch);
-        // Progressive rubber hardening as segment nears 1.8x resting length
-        const elastic =
-          LANYARD_CONFIG.springStiffness *
-          posStretch *
-          (1 + norm * norm * LANYARD_CONFIG.rubberProgressive);
-        const damper = LANYARD_CONFIG.springDamping * relVAlong;
-        forceMag = Math.max(0, preload + elastic + damper);
-      }
-
-      if (forceMag > 0) {
-        const fx = -nx * forceMag;
-        const fy = -ny * forceMag;
-        const fz = -nz * forceMag;
-        if (isDynamic[i]) {
-          a.addForce({ x: -fx, y: -fy, z: -fz }, false);
-        }
-        if (isDynamic[i + 1]) {
-          b.addForce({ x: fx, y: fy, z: fz }, false);
-        }
-      }
-    }
-
-    // Soft lateral self-center on chain when idle so release snaps back smoothly
-    if (card.current && !dragged) {
-      const cardMass = LANYARD_CONFIG.cardMass;
-      const cp = card.current.translation();
-      const cv = card.current.linvel();
-      card.current.resetForces(false);
-      // Very gentle centering only on small residual horizontal sway
-      if (Math.hypot(cv.x, cv.y) < 12) {
-        card.current.addForce({ x: -cp.x * cardMass * 0.25, y: 0, z: 0 }, false);
-      }
-    }
-  });
-
-  // Update cursor nicely
+  // Cursor hint
   useEffect(() => {
     gl.domElement.style.cursor = dragged ? 'grabbing' : hovered ? 'grab' : 'default';
   }, [gl, dragged, hovered]);
 
-  // Reset button snaps all bodies cleanly to neutral hanging pose
+  // Helper to place the card instantaneously at exact sleeping rest
+  const snapToRest = (targetFlipped: boolean) => {
+    if (!card.current) return;
+    card.current.setTranslation({ x: 0, y: restCardY, z: 0 }, false);
+    const q = math.quat.setFromEuler(math.euler.set(0, targetFlipped ? Math.PI : 0, 0, 'YXZ'));
+    card.current.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, false);
+    card.current.setLinvel({ x: 0, y: 0, z: 0 }, false);
+    card.current.setAngvel({ x: 0, y: 0, z: 0 }, false);
+    card.current.resetForces(true);
+    card.current.resetTorques(true);
+    card.current.sleep();
+    math.stillTimer = 0;
+    math.flipActive = false;
+    math.pendingThrow = false;
+    math.estVel.set(0, 0, 0);
+  };
+
+  // Start completely still on initial mount
+  useEffect(() => {
+    if (!card.current || math.initializedRest) return;
+    math.initializedRest = true;
+    snapToRest(flipped);
+  });
+
+  // Reset returns card to rest instantly with zero speed
   useEffect(() => {
     if (resetSignal === 0) return;
-    const ay = anchorY;
-    const sr = LANYARD_CONFIG.segmentRest;
-    j1.current?.setTranslation({ x: 0, y: ay - sr, z: 0 }, true);
-    j2.current?.setTranslation({ x: 0, y: ay - sr * 2, z: 0 }, true);
-    j3.current?.setTranslation({ x: 0, y: ay - sr * 3, z: 0 }, true);
-    card.current?.setTranslation(
-      { x: 0, y: ay - sr * 3 - LANYARD_CONFIG.cardAttachY, z: 0 },
-      true
-    );
-    const targetQ = math.quat.setFromEuler(
-      math.euler.set(0, flipped ? Math.PI : 0, 0, 'YXZ')
-    );
-    card.current?.setRotation({ x: targetQ.x, y: targetQ.y, z: targetQ.z, w: targetQ.w }, true);
-    [j1, j2, j3, card].forEach((ref) => {
-      ref.current?.setLinvel({ x: 0, y: 0, z: 0 }, true);
-      ref.current?.setAngvel({ x: 0, y: 0, z: 0 }, true);
-      ref.current?.wakeUp();
-    });
-    math.lerped1.set(0, ay - sr, 0);
-    math.lerped2.set(0, ay - sr * 2, 0);
-  }, [resetSignal, anchorY, flipped, math]);
+    snapToRest(flipped);
+  }, [resetSignal]);
 
-  // Apply gentle rotational impulse on Flip button toggle
+  // Flip button starts one finite flip transition (no permanent forced rotation)
   const prevFlipRef = useRef(flipped);
   useEffect(() => {
     if (prevFlipRef.current === flipped) return;
     prevFlipRef.current = flipped;
     if (reducedMotion) {
-      const targetQ = math.quat.setFromEuler(
-        math.euler.set(0, flipped ? Math.PI : 0, 0, 'YXZ')
-      );
-      card.current?.setRotation({ x: targetQ.x, y: targetQ.y, z: targetQ.z, w: targetQ.w }, true);
-      card.current?.setAngvel({ x: 0, y: 0, z: 0 }, true);
+      snapToRest(flipped);
       return;
     }
-    [j1, j2, j3, card].forEach((ref) => ref.current?.wakeUp());
-    const dir = flipped ? 1 : -1;
-    card.current?.setAngvel({ x: 0, y: dir * 4.2, z: 0 }, true);
-  }, [flipped, reducedMotion, math]);
+    math.flipActive = true;
+    math.stillTimer = 0;
+    card.current?.wakeUp();
+  }, [flipped, reducedMotion]);
 
-  // Window pointer tracking & conditional scroll blocking ONLY while dragging the card
+  // Fixed 1/120s physics step using impulses (ZERO addForce accumulation, pull-only elastic band!)
+  useBeforePhysicsStep(() => {
+    const body = card.current;
+    if (!body || reducedMotion || dragged) return;
+    if (body.isSleeping() && !math.flipActive) return;
+
+    const dt = LANYARD_CONFIG.timeStep;
+    const p = body.translation();
+    const r = body.rotation();
+    const lv = body.linvel();
+    const av = body.angvel();
+
+    math.cardPos.set(p.x, p.y, p.z);
+    math.quat.set(r.x, r.y, r.z, r.w);
+    math.vCenter.set(lv.x, lv.y, lv.z);
+    math.angVel.set(av.x, av.y, av.z);
+
+    // Exact world-space clip position & velocity
+    math.clipOff.set(0, LANYARD_CONFIG.cardAttachY, 0).applyQuaternion(math.quat);
+    math.clipWorld.copy(math.cardPos).add(math.clipOff);
+    math.rCross.crossVectors(math.angVel, math.clipOff);
+    math.vClip.copy(math.vCenter).add(math.rCross);
+
+    // Pull-only elastic impulse (ONLY when dist > unloadedRestLength — NEVER pushes!)
+    math.d.copy(math.clipWorld).sub(math.anchor);
+    const dist = math.d.length();
+    if (dist > LANYARD_CONFIG.unloadedRestLength && dist > 1e-5) {
+      math.n.copy(math.d).divideScalar(dist);
+      const stretch = dist - LANYARD_CONFIG.unloadedRestLength;
+      const vAlong = math.vClip.dot(math.n);
+      const fMag = Math.max(0, LANYARD_CONFIG.springStiffness * stretch + BAND_DAMPING * vAlong);
+      if (fMag > 0) {
+        math.imp.copy(math.n).multiplyScalar(-fMag * dt);
+        body.applyImpulseAtPoint(
+          { x: math.imp.x, y: math.imp.y, z: math.imp.z },
+          { x: math.clipWorld.x, y: math.clipWorld.y, z: math.clipWorld.z },
+          false
+        );
+      }
+    }
+
+    // Gentle flat-card lateral air drag (impulse scaled by dt) so wide flicks settle cleanly <= 3s
+    if (LANYARD_CONFIG.lateralAirDrag > 0) {
+      const kAir = -LANYARD_CONFIG.lateralAirDrag * LANYARD_CONFIG.cardMass * dt;
+      body.applyImpulse({ x: math.vCenter.x * kAir, y: 0, z: math.vCenter.z * kAir }, false);
+    }
+
+    // One-shot Flip spring ONLY while flipActive is true (turns off once settled)
+    if (math.flipActive) {
+      math.euler.setFromQuaternion(math.quat, 'YXZ');
+      const targetYaw = flipped ? Math.PI : 0;
+      const yawErr = normalizeAngle(targetYaw - math.euler.y);
+      const yawImp = (yawErr * 14.0 - math.angVel.y * 4.5) * dt;
+      body.applyTorqueImpulse({ x: 0, y: yawImp, z: 0 }, false);
+      if (Math.abs(yawErr) < 0.025 && Math.abs(math.angVel.y) < 0.08) {
+        math.flipActive = false;
+      }
+    }
+
+    // Cap linear & angular velocity every physics step (no launching/looping)
+    const lvAfter = body.linvel();
+    const lSpeed = Math.hypot(lvAfter.x, lvAfter.y, lvAfter.z);
+    if (lSpeed > LANYARD_CONFIG.maxLinSpeed) {
+      const s = LANYARD_CONFIG.maxLinSpeed / lSpeed;
+      body.setLinvel({ x: lvAfter.x * s, y: lvAfter.y * s, z: lvAfter.z * s }, false);
+    }
+    const avAfter = body.angvel();
+    const aSpeed = Math.hypot(avAfter.x, avAfter.y, avAfter.z);
+    if (aSpeed > LANYARD_CONFIG.maxAngSpeed) {
+      const s = LANYARD_CONFIG.maxAngSpeed / aSpeed;
+      body.setAngvel({ x: avAfter.x * s, y: avAfter.y * s, z: avAfter.z * s }, false);
+    }
+
+    // Clean sleep settlement check (zero residual jitter after ~2.5s)
+    const nearRest =
+      lSpeed < LANYARD_CONFIG.sleepLinThreshold &&
+      aSpeed < LANYARD_CONFIG.sleepAngThreshold &&
+      Math.abs(dist - LOADED_REST_LENGTH) < LANYARD_CONFIG.sleepDistThreshold &&
+      Math.abs(math.clipWorld.x) < 0.14 &&
+      !math.flipActive;
+    if (nearRest) {
+      math.stillTimer += dt;
+      if (math.stillTimer >= LANYARD_CONFIG.sleepHoldSeconds) {
+        snapToRest(flipped);
+      }
+    } else {
+      math.stillTimer = 0;
+    }
+  });
+
+  // Pointer drag tracking + conditional scroll blocking ONLY during card drag
   useEffect(() => {
     const dom = gl.domElement;
 
@@ -581,13 +586,14 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
         onToggleFlip();
         return;
       }
-      // Queue capped release velocity to apply once Rapier switches back to dynamic
-      const maxS = LANYARD_CONFIG.maxThrowSpeed;
+      // Cap throw speed on release
       math.throwVel.copy(math.estVel);
+      const maxS = LANYARD_CONFIG.maxLinSpeed * 0.72;
       if (math.throwVel.length() > maxS) {
         math.throwVel.setLength(maxS);
       }
       math.pendingThrow = true;
+      math.stillTimer = 0;
     };
 
     window.addEventListener('pointermove', onMove);
@@ -603,294 +609,218 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
   }, [gl, dragged, math, onToggleFlip]);
 
   useFrame((state, rawDt) => {
-    const dt = Math.min(rawDt, 0.05);
-    math.simTime += dt;
+    const dt = Math.min(rawDt, LANYARD_CONFIG.maxFrameDt);
+    math.elapsed += dt;
+    const body = card.current;
+    if (!body) return;
 
-    if (!fixed.current || !j1.current || !j2.current || !j3.current || !card.current) return;
-
-    // Wake sleeping bodies if phone gravity tilt changed
+    // Wake body ONLY if user-enabled phone tilt shifted > 3 degrees
     if (wakeSignalRef.current !== math.lastWakeSeen) {
       math.lastWakeSeen = wakeSignalRef.current;
-      [j1, j2, j3, card].forEach((ref) => ref.current?.wakeUp());
+      math.stillTimer = 0;
+      body.wakeUp();
     }
 
-    // Apply capped throw velocity on first frame after switching back to dynamic
+    // Apply capped throw velocity on first dynamic frame after drag release
     if (math.pendingThrow && !dragged) {
       math.pendingThrow = false;
-      card.current.wakeUp();
-      card.current.setLinvel(
-        { x: math.throwVel.x, y: math.throwVel.y, z: 0 },
-        true
-      );
-      const av = card.current.angvel();
-      card.current.setAngvel(
-        {
-          x: Math.max(-LANYARD_CONFIG.maxThrowSpin, Math.min(LANYARD_CONFIG.maxThrowSpin, av.x)),
-          y: Math.max(-LANYARD_CONFIG.maxThrowSpin, Math.min(LANYARD_CONFIG.maxThrowSpin, av.y)),
-          z: Math.max(-LANYARD_CONFIG.maxThrowSpin, Math.min(LANYARD_CONFIG.maxThrowSpin, av.z)),
-        },
-        true
-      );
+      body.wakeUp();
+      body.setLinvel({ x: math.throwVel.x, y: math.throwVel.y, z: 0 }, true);
     }
 
-    // Reduced motion: keep card completely still facing target side
-    if (reducedMotion) {
-      const sr = LANYARD_CONFIG.segmentRest;
-      math.v0.set(0, anchorY, 0);
-      math.v1.set(0, anchorY - sr, 0);
-      math.v2.set(0, anchorY - sr * 2, 0);
-      math.v3.set(0, anchorY - sr * 3, 0);
-      math.curve.points[0].copy(math.v0);
-      math.curve.points[1].copy(math.v1);
-      math.curve.points[2].copy(math.v2);
-      math.curve.points[3].copy(math.v3);
-      lineGeo.setPoints(math.curve.getPoints(LANYARD_CONFIG.curveSamples));
-      lineMat.lineWidth = LANYARD_CONFIG.baseLineWidth;
-      return;
-    }
-
-    // Kinematic drag following the exact grab offset, clamped only to screen edges
-    if (dragged) {
+    // Kinematic drag following exact grab offset with progressive rubber pull curve
+    if (dragged && !reducedMotion) {
       math.raycaster.setFromCamera(math.ndc, state.camera);
       math.raycaster.ray.intersectPlane(math.dragPlane, math.hit);
 
       let tx = math.hit.x - math.grabOffset.x;
       let ty = math.hit.y - math.grabOffset.y;
 
-      // Keep card inside visible screen edges (generous bottom pull so 1.8x stretch never clips!)
+      // Progressive soft rubber resistance past loaded resting length (no sudden wall)
+      const rawDx = tx;
+      const rawDy = ty + LANYARD_CONFIG.cardAttachY - anchorY;
+      const rawDist = Math.hypot(rawDx, rawDy);
+      if (rawDist > LOADED_REST_LENGTH && rawDist > 1e-4) {
+        const span = MAX_ROPE_LENGTH - LOADED_REST_LENGTH;
+        const norm = (rawDist - LOADED_REST_LENGTH) / span;
+        const effDist = LOADED_REST_LENGTH + span * Math.tanh(norm * 1.15);
+        const s = effDist / rawDist;
+        tx = rawDx * s;
+        ty = anchorY + rawDy * s - LANYARD_CONFIG.cardAttachY;
+      }
+
+      // Keep card inside visible screen edges
       const halfW = LANYARD_CONFIG.cardWidth * 0.46;
       const halfH = LANYARD_CONFIG.cardHeight * 0.48;
       const minX = -viewport.width / 2 + halfW;
       const maxX = viewport.width / 2 - halfW;
       const minY = state.camera.position.y - viewport.height / 2 + halfH + 0.08;
       const maxY = anchorY - LANYARD_CONFIG.cardAttachY * 0.5;
-
-      // Progressive rubber pull mapping (feels gradually tighter like rubber, no sudden wall)
-      const rawDx = tx;
-      const rawDy = ty + LANYARD_CONFIG.cardAttachY - anchorY;
-      const maxDist = REST_TOTAL * LANYARD_CONFIG.maxStretch;
-      const rawDist = Math.hypot(rawDx, rawDy);
-      if (rawDist > REST_TOTAL && rawDist > 1e-4) {
-        const span = maxDist - REST_TOTAL;
-        const norm = (rawDist - REST_TOTAL) / span;
-        // Soft tanh saturation smoothly approaches 1.8x resting length
-        const effDist = REST_TOTAL + span * Math.tanh(norm * 1.15);
-        const s = effDist / rawDist;
-        tx = rawDx * s;
-        ty = anchorY + rawDy * s - LANYARD_CONFIG.cardAttachY;
-      }
-
       tx = Math.max(minX, Math.min(maxX, tx));
       ty = Math.max(minY, Math.min(maxY, ty));
 
-      // Smooth release velocity estimate
-      const elapsed = Math.max(0.008, dt);
+      const elapsed = Math.max(0.016, dt);
       const instVx = (tx - math.lastTarget.x) / elapsed;
       const instVy = (ty - math.lastTarget.y) / elapsed;
       math.estVel.x = math.estVel.x * 0.65 + instVx * 0.35;
       math.estVel.y = math.estVel.y * 0.65 + instVy * 0.35;
       math.lastTarget.set(tx, ty, 0);
 
-      [card, j1, j2, j3, fixed].forEach((ref) => ref.current?.wakeUp());
-      card.current.setNextKinematicTranslation({ x: tx, y: ty, z: 0 });
-    } else {
-      // Dynamic mode: soft self-righting toward front or back face + gentle breeze
-      const r = card.current.rotation();
-      math.quat.set(r.x, r.y, r.z, r.w);
-      math.euler.setFromQuaternion(math.quat, 'YXZ');
-
-      const targetYaw = flipped ? Math.PI : 0;
-      const yawErr = normalizeAngle(targetYaw - math.euler.y);
-      const av = card.current.angvel();
-      const vyTorque = yawErr * LANYARD_CONFIG.flipTorqueGain - av.y * LANYARD_CONFIG.selfRightStrength;
-      card.current.setAngvel(
-        {
-          x: Math.max(-LANYARD_CONFIG.maxThrowSpin, Math.min(LANYARD_CONFIG.maxThrowSpin, av.x)),
-          y: Math.max(-LANYARD_CONFIG.maxThrowSpin, Math.min(LANYARD_CONFIG.maxThrowSpin, av.y + vyTorque * dt)),
-          z: Math.max(-LANYARD_CONFIG.maxThrowSpin, Math.min(LANYARD_CONFIG.maxThrowSpin, av.z)),
-        },
-        false
-      );
-
-      // Keep vertical/horizontal card bounce lively & clean within view
-      const tPos = card.current.translation();
-      const lv = card.current.linvel();
-      const minX = -viewport.width / 2 + LANYARD_CONFIG.cardWidth * 0.44;
-      const maxX = viewport.width / 2 - LANYARD_CONFIG.cardWidth * 0.44;
-      const minY = state.camera.position.y - viewport.height / 2 + LANYARD_CONFIG.cardHeight * 0.44;
-      if (tPos.x < minX || tPos.x > maxX || tPos.y < minY) {
-        card.current.setTranslation(
-          {
-            x: Math.max(minX, Math.min(maxX, tPos.x)),
-            y: Math.max(minY, tPos.y),
-            z: tPos.z,
-          },
-          true
-        );
-        card.current.setLinvel(
-          {
-            x: tPos.x < minX && lv.x < 0 ? -lv.x * 0.35 : tPos.x > maxX && lv.x > 0 ? -lv.x * 0.35 : lv.x,
-            y: tPos.y < minY && lv.y < 0 ? -lv.y * 0.3 : lv.y,
-            z: lv.z,
-          },
-          true
-        );
-      }
+      body.wakeUp();
+      body.setNextKinematicTranslation({ x: tx, y: ty, z: 0 });
     }
 
-    // Update smooth Catmull-Rom MeshLine from anchor -> j1 -> j2 -> j3
-    const pFixed = fixed.current.translation();
-    const p1 = j1.current.translation();
-    const p2 = j2.current.translation();
-    const p3 = j3.current.translation();
+    // Update single smooth Catmull-Rom curve directly between fixed anchor & card clip
+    const p = body.translation();
+    const r = body.rotation();
+    math.cardPos.set(p.x, p.y, p.z);
+    math.quat.set(r.x, r.y, r.z, r.w);
+    math.clipOff.set(0, LANYARD_CONFIG.cardAttachY, 0).applyQuaternion(math.quat);
+    math.clipWorld.copy(math.cardPos).add(math.clipOff);
 
-    math.v0.set(pFixed.x, pFixed.y, pFixed.z);
-    math.v1.set(p1.x, p1.y, p1.z);
-    math.v2.set(p2.x, p2.y, p2.z);
-    math.v3.set(p3.x, p3.y, p3.z);
+    math.d.copy(math.clipWorld).sub(math.anchor);
+    const dist = math.d.length();
+    const slack = Math.max(0, LOADED_REST_LENGTH - dist);
 
-    // Frame-rate-independent smoothing on intermediate nodes prevents micro-jitter
-    const d1 = Math.max(0.1, Math.min(1, math.lerped1.distanceTo(math.v1)));
-    const d2 = Math.max(0.1, Math.min(1, math.lerped2.distanceTo(math.v2)));
-    const s1 = LANYARD_CONFIG.lerpMinSpeed + d1 * (LANYARD_CONFIG.lerpMaxSpeed - LANYARD_CONFIG.lerpMinSpeed);
-    const s2 = LANYARD_CONFIG.lerpMinSpeed + d2 * (LANYARD_CONFIG.lerpMaxSpeed - LANYARD_CONFIG.lerpMinSpeed);
-    math.lerped1.lerp(math.v1, 1 - Math.exp(-s1 * dt));
-    math.lerped2.lerp(math.v2, 1 - Math.exp(-s2 * dt));
+    // Smooth curve bends gently when slack or moving, straightens cleanly when taut
+    math.ctrl1.copy(math.anchor).lerp(math.clipWorld, 0.33);
+    math.ctrl2.copy(math.anchor).lerp(math.clipWorld, 0.67);
+    if (slack > 0.01) {
+      const sag = Math.min(0.9, slack * 0.55);
+      math.ctrl1.x += sag * 0.55;
+      math.ctrl1.y -= sag * 0.2;
+      math.ctrl2.x += sag * 0.65;
+      math.ctrl2.y -= sag * 0.25;
+    }
 
-    math.curve.points[0].copy(math.v3);
-    math.curve.points[1].copy(math.lerped2);
-    math.curve.points[2].copy(math.lerped1);
-    math.curve.points[3].copy(math.v0);
-
+    math.curve.points[0].copy(math.clipWorld);
+    math.curve.points[1].copy(math.ctrl2);
+    math.curve.points[2].copy(math.ctrl1);
+    math.curve.points[3].copy(math.anchor);
     lineGeo.setPoints(math.curve.getPoints(LANYARD_CONFIG.curveSamples));
 
-    // Thin MeshLine down to ~60% width as total chain length stretches toward 1.8x
-    const totalLen =
-      math.v0.distanceTo(math.v1) + math.v1.distanceTo(math.v2) + math.v2.distanceTo(math.v3);
-    const stretchRatio = Math.max(0.95, totalLen / REST_TOTAL);
+    // Thin smoothly down to 60% width as band stretches beyond loaded resting length
+    const stretchRatio = Math.max(0.96, dist / LOADED_REST_LENGTH);
     const widthFactor = Math.max(
       LANYARD_CONFIG.minWidthFactor,
       Math.min(1.02, 1 / Math.pow(stretchRatio, LANYARD_CONFIG.thinExponent))
     );
     lineMat.lineWidth = LANYARD_CONFIG.baseLineWidth * widthFactor;
+
+    // Emit lightweight telemetry every ~100ms (used for data attributes / verification)
+    if (onTelemetry && math.elapsed - math.lastTelTime > 0.1) {
+      math.lastTelTime = math.elapsed;
+      const lv = body.linvel();
+      const av = body.angvel();
+      onTelemetry(
+        Math.hypot(lv.x, lv.y, lv.z),
+        Math.hypot(av.x, av.y, av.z),
+        body.isSleeping(),
+        dist
+      );
+    }
   });
-
-  const segmentProps = {
-    type: 'dynamic' as const,
-    canSleep: true,
-    colliders: false as const,
-    angularDamping: LANYARD_CONFIG.damping,
-    linearDamping: LANYARD_CONFIG.damping,
-  };
-
-  const sr = LANYARD_CONFIG.segmentRest;
 
   return (
     <>
-      <group>
-        {/* Fixed anchor hidden above the top edge */}
-        <RigidBody ref={fixed} position={[0, anchorY, 0]} {...segmentProps} type="fixed" />
+      {/* Fixed anchor hidden above top edge */}
+      <RigidBody ref={fixed} position={[0, anchorY, 0]} type="fixed" colliders={false} />
 
-        {/* Three small dynamic chain bodies with explicit mass for exact preload */}
-        <RigidBody ref={j1} position={[0, anchorY - sr, 0]} {...segmentProps}>
-          <BallCollider args={[0.1]} mass={LANYARD_CONFIG.chainMass} />
-        </RigidBody>
-        <RigidBody ref={j2} position={[0, anchorY - sr * 2, 0]} {...segmentProps}>
-          <BallCollider args={[0.1]} mass={LANYARD_CONFIG.chainMass} />
-        </RigidBody>
-        <RigidBody ref={j3} position={[0, anchorY - sr * 3, 0]} {...segmentProps}>
-          <BallCollider args={[0.1]} mass={LANYARD_CONFIG.chainMass} />
-        </RigidBody>
+      {/* Single hanging card body — no free-moving middle bodies that can kink */}
+      <RigidBody
+        ref={card}
+        position={[0, restCardY, 0]}
+        type={dragged ? 'kinematicPosition' : 'dynamic'}
+        canSleep
+        colliders={false}
+        linearDamping={LANYARD_CONFIG.linearDamping}
+        angularDamping={LANYARD_CONFIG.angularDamping}
+      >
+        <CuboidCollider
+          args={[
+            LANYARD_CONFIG.cardWidth / 2,
+            LANYARD_CONFIG.cardHeight / 2,
+            LANYARD_CONFIG.cardThick / 2,
+          ]}
+          mass={LANYARD_CONFIG.cardMass}
+        />
 
-        {/* Card rigid body attached via spherical joint */}
-        <RigidBody
-          ref={card}
-          position={[0, anchorY - sr * 3 - LANYARD_CONFIG.cardAttachY, 0]}
-          {...segmentProps}
-          type={dragged ? 'kinematicPosition' : 'dynamic'}
+        <group
+          onPointerOver={() => setHovered(true)}
+          onPointerOut={() => setHovered(false)}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            if (!card.current || reducedMotion) return;
+            const dom = gl.domElement;
+            math.moved = false;
+            math.startClientX = e.clientX;
+            math.startClientY = e.clientY;
+            dom.style.touchAction = 'none';
+            try {
+              dom.setPointerCapture(e.pointerId);
+            } catch {
+              // Ignore synthetic events
+            }
+            const rect = dom.getBoundingClientRect();
+            math.ndc.set(
+              ((e.clientX - rect.left) / rect.width) * 2 - 1,
+              -((e.clientY - rect.top) / rect.height) * 2 + 1
+            );
+            const t = card.current.translation();
+            math.grabOffset.set(e.point.x - t.x, e.point.y - t.y, 0);
+            math.lastTarget.set(t.x, t.y, 0);
+            math.estVel.set(0, 0, 0);
+            math.pendingThrow = false;
+            math.stillTimer = 0;
+            setDragged(true);
+          }}
         >
-          <CuboidCollider
-            args={[
-              LANYARD_CONFIG.cardWidth / 2,
-              LANYARD_CONFIG.cardHeight / 2,
-              LANYARD_CONFIG.cardThick / 2,
-            ]}
-            mass={LANYARD_CONFIG.cardMass}
-          />
+          {/* Metal clip locked at top of card */}
+          <mesh position={[0, LANYARD_CONFIG.cardAttachY - 0.04, 0]}>
+            <boxGeometry args={[0.68, LANYARD_CONFIG.clipHeight, 0.16]} />
+            <meshStandardMaterial color="#e8e8e8" metalness={0.82} roughness={0.22} />
+          </mesh>
 
-          <group
-            onPointerOver={() => setHovered(true)}
-            onPointerOut={() => setHovered(false)}
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              if (!card.current) return;
-              const dom = gl.domElement;
-              math.moved = false;
-              math.startClientX = e.clientX;
-              math.startClientY = e.clientY;
-              dom.style.touchAction = 'none';
-              try {
-                dom.setPointerCapture(e.pointerId);
-              } catch {
-                // Ignore synthetic events
-              }
+          {/* Dark card body rim */}
+          <mesh>
+            <boxGeometry
+              args={[
+                LANYARD_CONFIG.cardWidth + 0.04,
+                LANYARD_CONFIG.cardHeight + 0.04,
+                LANYARD_CONFIG.cardThick,
+              ]}
+            />
+            <meshStandardMaterial color="#0d0d0d" roughness={0.38} />
+          </mesh>
 
-              const rect = dom.getBoundingClientRect();
-              math.ndc.set(
-                ((e.clientX - rect.left) / rect.width) * 2 - 1,
-                -((e.clientY - rect.top) / rect.height) * 2 + 1
-              );
-              const t = card.current.translation();
-              math.grabOffset.set(e.point.x - t.x, e.point.y - t.y, 0);
-              math.lastTarget.set(t.x, t.y, 0);
-              math.estVel.set(0, 0, 0);
-              math.pendingThrow = false;
-              setDragged(true);
-            }}
+          {/* Front face: 1280×1920 sRGB, zero tone mapping */}
+          <mesh position={[0, 0, LANYARD_CONFIG.cardThick / 2 + 0.004]}>
+            <planeGeometry args={[LANYARD_CONFIG.cardWidth, LANYARD_CONFIG.cardHeight]} />
+            <meshBasicMaterial map={frontTex} toneMapped={false} />
+          </mesh>
+
+          {/* Back face: 1280×1920 sRGB, zero tone mapping */}
+          <mesh
+            position={[0, 0, -(LANYARD_CONFIG.cardThick / 2 + 0.004)]}
+            rotation={[0, Math.PI, 0]}
           >
-            {/* Metal lanyard clip locked at top of card */}
-            <mesh position={[0, LANYARD_CONFIG.cardAttachY - 0.04, 0]}>
-              <boxGeometry args={[0.68, LANYARD_CONFIG.clipHeight, 0.16]} />
-              <meshStandardMaterial color="#e8e8e8" metalness={0.82} roughness={0.22} />
-            </mesh>
+            <planeGeometry args={[LANYARD_CONFIG.cardWidth, LANYARD_CONFIG.cardHeight]} />
+            <meshBasicMaterial map={backTex} toneMapped={false} />
+          </mesh>
+        </group>
+      </RigidBody>
 
-            {/* Dark card body rim */}
-            <mesh>
-              <boxGeometry
-                args={[
-                  LANYARD_CONFIG.cardWidth + 0.04,
-                  LANYARD_CONFIG.cardHeight + 0.04,
-                  LANYARD_CONFIG.cardThick,
-                ]}
-              />
-              <meshStandardMaterial color="#0d0d0d" roughness={0.38} />
-            </mesh>
-
-            {/* Front face: 1280×1920 sRGB, zero tone mapping */}
-            <mesh position={[0, 0, LANYARD_CONFIG.cardThick / 2 + 0.004]}>
-              <planeGeometry args={[LANYARD_CONFIG.cardWidth, LANYARD_CONFIG.cardHeight]} />
-              <meshBasicMaterial map={frontTex} toneMapped={false} />
-            </mesh>
-
-            {/* Back face: 1280×1920 sRGB, zero tone mapping */}
-            <mesh
-              position={[0, 0, -(LANYARD_CONFIG.cardThick / 2 + 0.004)]}
-              rotation={[0, Math.PI, 0]}
-            >
-              <planeGeometry args={[LANYARD_CONFIG.cardWidth, LANYARD_CONFIG.cardHeight]} />
-              <meshBasicMaterial map={backTex} toneMapped={false} />
-            </mesh>
-          </group>
-        </RigidBody>
-      </group>
-
-      {/* Smooth curved MeshLine band (depthTest enabled so it tucks behind clip/card) */}
-      <mesh ref={bandMeshRef} geometry={lineGeo} material={lineMat} frustumCulled={false} />
+      {/* Single smooth curved MeshLine band */}
+      <mesh geometry={lineGeo} material={lineMat} frustumCulled={false} />
     </>
   );
 }
 
-/** Smoothly maps deviceorientation tilt relative to initial holding angle -> Rapier gravity */
+/**
+ * Phone tilt (deviceorientation):
+ * - OFF until user explicitly taps Enable tilt
+ * - Ignores tilt changes under 3 degrees so card never wakes from micro-noise
+ */
 function useTiltedGravity(tiltEnabled: boolean, reducedMotion: boolean) {
   const [gravity, setGravity] = useState<[number, number, number]>([
     0,
@@ -907,6 +837,8 @@ function useTiltedGravity(tiltEnabled: boolean, reducedMotion: boolean) {
 
     let neutralBeta: number | null = null;
     let neutralGamma: number | null = null;
+    let lastTiltXDeg = 0;
+    let lastTiltZDeg = 0;
     let curX = 0;
     let curY: number = LANYARD_CONFIG.gravity;
     let curZ = 0;
@@ -921,12 +853,12 @@ function useTiltedGravity(tiltEnabled: boolean, reducedMotion: boolean) {
       if (neutralBeta === null || neutralGamma === null) {
         neutralBeta = e.beta;
         neutralGamma = e.gamma;
+        return;
       }
 
       const dBeta = e.beta - neutralBeta;
       const dGamma = e.gamma - neutralGamma;
 
-      // Account for portrait vs landscape screen orientation
       const angle =
         typeof screen !== 'undefined' && screen.orientation
           ? screen.orientation.angle
@@ -945,6 +877,16 @@ function useTiltedGravity(tiltEnabled: boolean, reducedMotion: boolean) {
         tiltZ = -dBeta;
       }
 
+      // Ignore changes under 3 degrees
+      if (
+        Math.abs(tiltX - lastTiltXDeg) < LANYARD_CONFIG.tiltDeadzoneDeg &&
+        Math.abs(tiltZ - lastTiltZDeg) < LANYARD_CONFIG.tiltDeadzoneDeg
+      ) {
+        return;
+      }
+      lastTiltXDeg = tiltX;
+      lastTiltZDeg = tiltZ;
+
       const maxRad = (LANYARD_CONFIG.tiltMaxDeg * Math.PI) / 180;
       const rx = Math.max(-maxRad, Math.min(maxRad, (tiltX * Math.PI) / 180));
       const rz = Math.max(-maxRad, Math.min(maxRad, (tiltZ * Math.PI) / 180));
@@ -952,7 +894,10 @@ function useTiltedGravity(tiltEnabled: boolean, reducedMotion: boolean) {
 
       targetX = Math.sin(rx) * g;
       targetZ = Math.sin(rz) * g * 0.45;
-      targetY = -Math.max(g * 0.72, Math.sqrt(Math.max(1, g * g - targetX * targetX - targetZ * targetZ)));
+      targetY = -Math.max(
+        g * 0.72,
+        Math.sqrt(Math.max(1, g * g - targetX * targetX - targetZ * targetZ))
+      );
     };
 
     const tick = (now: number) => {
@@ -962,8 +907,7 @@ function useTiltedGravity(tiltEnabled: boolean, reducedMotion: boolean) {
       const nx = curX + (targetX - curX) * k;
       const ny = curY + (targetY - curY) * k;
       const nz = curZ + (targetZ - curZ) * k;
-      const delta = Math.hypot(nx - curX, ny - curY, nz - curZ);
-      if (delta > LANYARD_CONFIG.tiltWakeEpsilon) {
+      if (Math.hypot(nx - curX, ny - curY, nz - curZ) > 0.25) {
         curX = nx;
         curY = ny;
         curZ = nz;
@@ -1037,12 +981,13 @@ export default function LanyardCanvas(props: LanyardCanvasProps) {
         interpolate
         paused={!props.inView || props.reducedMotion}
       >
-        <Band
+        <SingleElasticLanyard
           flipped={props.flipped}
           onToggleFlip={props.onToggleFlip}
           resetSignal={props.resetSignal}
           reducedMotion={props.reducedMotion}
           wakeSignalRef={wakeSignalRef}
+          onTelemetry={props.onTelemetry}
         />
       </Physics>
     </Canvas>
