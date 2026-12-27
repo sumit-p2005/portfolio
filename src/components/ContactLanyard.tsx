@@ -51,14 +51,14 @@ export function ContactLanyard() {
       codeSnippet={CODE_SNIPPET}
       uiBgClass="bg-[#050505] text-[#e8e8e8]"
     >
-      <div className="mx-auto max-w-6xl px-5 pb-20 pt-20 sm:px-8 sm:pt-24 lg:px-12">
-        <h2 className="mb-10 text-[clamp(2.2rem,6vw,4.5rem)] font-extrabold leading-[0.95] tracking-[-0.04em] text-[#fafaf7]">
-          Contact
-        </h2>
+      <div className="relative overflow-hidden">
+        {/* Left column sits above canvas with pointer-events-none on the wrapper so right side stays 100% draggable */}
+        <div className="pointer-events-none relative z-10 mx-auto max-w-6xl px-5 pb-6 pt-20 sm:px-8 sm:pt-24 lg:min-h-[780px] lg:px-12 lg:pb-24">
+          <h2 className="mb-10 text-[clamp(2.2rem,6vw,4.5rem)] font-extrabold leading-[0.95] tracking-[-0.04em] text-[#fafaf7]">
+            Contact
+          </h2>
 
-        {/* Aligned top-to-top with the email box */}
-        <div className="grid items-start gap-8 lg:grid-cols-[0.88fr_1.12fr] lg:gap-10">
-          <div className="space-y-5">
+          <div className="pointer-events-auto max-w-md space-y-5 lg:w-[44%]">
             <div className="border border-[rgba(232,232,232,0.28)] bg-[#0c0c0c] p-6 sm:p-7">
               <p className="text-xs text-[#b8b8b8]">Email</p>
               <a
@@ -90,7 +90,7 @@ export function ContactLanyard() {
                 href={PROFILE.linkedinUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="hero-action-btn flex items-center justify-between border border-[rgba(232,232,232,0.25)] px-4 py-3.5 text-sm font-extrabold text-[#ff6ac1] hover:border-[#ff6ac1]"
+                className="hero-action-btn flex items-center justify-between border border-[rgba(232,232,232,0.25)] bg-[#050505] px-4 py-3.5 text-sm font-extrabold text-[#ff6ac1] hover:border-[#ff6ac1]"
               >
                 <span>LinkedIn</span>
                 <ExternalLink className="h-4 w-4" aria-hidden="true" />
@@ -99,7 +99,7 @@ export function ContactLanyard() {
                 href={PROFILE.githubUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="hero-action-btn flex items-center justify-between border border-[rgba(232,232,232,0.25)] px-4 py-3.5 text-sm font-extrabold text-[#5ee7ff] hover:border-[#5ee7ff]"
+                className="hero-action-btn flex items-center justify-between border border-[rgba(232,232,232,0.25)] bg-[#050505] px-4 py-3.5 text-sm font-extrabold text-[#5ee7ff] hover:border-[#5ee7ff]"
               >
                 <span>GitHub</span>
                 <ExternalLink className="h-4 w-4" aria-hidden="true" />
@@ -110,7 +110,7 @@ export function ContactLanyard() {
               <button
                 type="button"
                 onClick={() => setFlipped((f) => !f)}
-                className="hero-action-btn inline-flex cursor-pointer items-center gap-2 border border-[#e8e8e8]/30 px-4 py-2 text-xs font-extrabold text-[#e8e8e8]"
+                className="hero-action-btn inline-flex cursor-pointer items-center gap-2 border border-[#e8e8e8]/30 bg-[#050505] px-4 py-2 text-xs font-extrabold text-[#e8e8e8]"
               >
                 <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
                 {flipped ? 'Show front' : 'Flip ID card'}
@@ -118,42 +118,42 @@ export function ContactLanyard() {
               <button
                 type="button"
                 onClick={() => setResetSignal((n) => n + 1)}
-                className="hero-action-btn cursor-pointer border border-[#e8e8e8]/20 px-4 py-2 text-xs text-[#b8b8b8] hover:text-[#e8e8e8]"
+                className="hero-action-btn cursor-pointer border border-[#e8e8e8]/20 bg-[#050505] px-4 py-2 text-xs text-[#b8b8b8] hover:text-[#e8e8e8]"
               >
                 Reset swing
               </button>
             </div>
           </div>
+        </div>
 
-          {/* Larger crisp 3D ID Card stage aligned straight with the email box top */}
-          <div
-            ref={stageRef}
-            className="relative h-[560px] w-full overflow-hidden border border-[rgba(232,232,232,0.25)] bg-[#0c0c0c] sm:h-[740px]"
-            aria-label="3D swinging ID card on elastic lanyard"
-          >
-            {load3D ? (
-              <Suspense
-                fallback={
-                  <div className="flex h-full items-center justify-center text-xs text-[#b8b8b8]">
-                    Loading 3D ID card...
-                  </div>
-                }
-              >
-                <LanyardCanvas
-                  flipped={flipped}
-                  onToggleFlip={() => setFlipped((f) => !f)}
-                  resetSignal={resetSignal}
-                />
-              </Suspense>
-            ) : (
-              <div className="flex h-full items-center justify-center text-xs text-[#b8b8b8]">
-                3D ID card
-              </div>
-            )}
-            <span className="pointer-events-none absolute bottom-3 left-3 text-[11px] text-[#b8b8b8]">
-              Drag to swing · Click to flip
-            </span>
-          </div>
+        {/* Transparent borderless canvas covering the entire right side on desktop (below controls on mobile) */}
+        <div
+          ref={stageRef}
+          className="relative h-[540px] w-full lg:absolute lg:inset-y-0 lg:left-[40%] lg:right-0 lg:z-0 lg:h-auto lg:w-auto"
+          aria-label="3D swinging ID card on elastic lanyard"
+        >
+          {load3D ? (
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center text-xs text-[#b8b8b8]">
+                  Loading 3D ID card...
+                </div>
+              }
+            >
+              <LanyardCanvas
+                flipped={flipped}
+                onToggleFlip={() => setFlipped((f) => !f)}
+                resetSignal={resetSignal}
+              />
+            </Suspense>
+          ) : (
+            <div className="flex h-full items-center justify-center text-xs text-[#b8b8b8]">
+              3D ID card
+            </div>
+          )}
+          <span className="pointer-events-none absolute bottom-5 right-6 text-[11px] text-[#b8b8b8]/75 lg:bottom-8 lg:right-12">
+            Drag to swing · Click to flip
+          </span>
         </div>
       </div>
     </CodeToUiWipe>
