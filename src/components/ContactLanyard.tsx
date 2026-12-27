@@ -112,7 +112,7 @@ export function ContactLanyard() {
     >
       <div className="relative overflow-hidden">
         {/* Left column sits above canvas with pointer-events-none on wrapper so right side stays draggable */}
-        <div className="pointer-events-none relative z-10 mx-auto max-w-6xl px-5 pb-6 pt-20 sm:px-8 sm:pt-24 lg:min-h-[780px] lg:px-12 lg:pb-24">
+        <div className="pointer-events-none relative z-10 mx-auto max-w-6xl px-5 pb-6 pt-20 sm:px-8 sm:pt-24 lg:min-h-[820px] lg:px-12 lg:pb-24">
           <h2 className="mb-10 text-[clamp(2.2rem,6vw,4.5rem)] font-extrabold leading-[0.95] tracking-[-0.04em] text-[#fafaf7]">
             Contact
           </h2>

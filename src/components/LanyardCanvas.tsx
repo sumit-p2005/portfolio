@@ -6,9 +6,9 @@ import {
   Physics,
   RapierRigidBody,
   RigidBody,
+  useBeforePhysicsStep,
   useRopeJoint,
   useSphericalJoint,
-  useSpringJoint,
 } from '@react-three/rapier';
 import { MeshLineGeometry, MeshLineMaterial } from 'meshline';
 import * as THREE from 'three';
@@ -26,13 +26,19 @@ export const LANYARD_CONFIG = {
   timeStep: 1 / 60, // fixed timestep with interpolation enabled
 
   // Strap geometry & elastic limits
-  segmentRest: 0.62, // 3 segments -> 1.86 resting length (clean headroom on mobile & desktop)
-  maxStretch: 1.8, // hard rope limit at 1.8x resting length
-  springStiffness: 76,
-  springDamping: 4.2,
+  segmentRest: 1.05, // 3 segments -> 3.15 resting total (~185px visible), 1.8x -> 5.67 (~365px visible)
+  maxStretch: 1.8, // hard rope limit at 1.8x resting length per segment
+  springStiffness: 26, // softer rubber spring-damper forces (pre-loaded for 0 rest sag!)
+  springDamping: 2.2, // lively 2-3 bounce decay
+  rubberProgressive: 2.4, // pull gets gradually harder as stretch nears 1.8x
   curveSamples: 36,
-  baseLineWidth: 0.56,
-  thinExponent: 0.65, // band thins as it stretches
+  baseLineWidth: 0.62,
+  minWidthFactor: 0.6, // band thins down to ~60% width at 1.8x stretch
+  thinExponent: 0.87, // 1 / 1.8^0.87 ≈ 0.60
+
+  // Body masses (exact so pre-loaded rest tension gives zero gravity sag)
+  chainMass: 0.15,
+  cardMass: 1.6,
 
   // Card dimensions (~40% larger than original 2.76 × 4.12)
   cardWidth: 3.6,
@@ -72,7 +78,7 @@ export interface LanyardCanvasProps {
   reducedMotion: boolean;
 }
 
-/** Procedural violet + coral woven band texture (no external assets) */
+/** Procedural violet + coral woven band texture with visible hash marks that elongate on stretch */
 function makeStrapTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 256;
@@ -83,18 +89,26 @@ function makeStrapTexture(): THREE.CanvasTexture {
   ctx.fillRect(0, 0, c.width, c.height);
 
   // MeshLine maps U along the length and V across the width!
-  ctx.fillStyle = 'rgba(255,255,255,0.06)';
-  for (let y = 0; y < c.height; y += 12) {
-    ctx.fillRect(0, y, c.width, 2);
+  // Crisp woven tick marks so pattern elongation is unmistakably visible as the band stretches.
+  ctx.fillStyle = 'rgba(255,255,255,0.22)';
+  for (let x = 0; x < c.width; x += 32) {
+    ctx.fillRect(x, 6, 4, 18);
+    ctx.fillRect(x, c.height - 24, 4, 18);
   }
-  ctx.fillStyle = 'rgba(5,5,5,0.1)';
-  for (let x = 0; x < c.width; x += 8) {
-    ctx.fillRect(x, 0, 2, c.height);
+  ctx.fillStyle = 'rgba(5,5,5,0.24)';
+  for (let x = 16; x < c.width; x += 32) {
+    ctx.fillRect(x, 0, 3, c.height);
+  }
+
+  // Subtle lengthwise sheen lines
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  for (let y = 0; y < c.height; y += 16) {
+    ctx.fillRect(0, y, c.width, 2);
   }
 
   // Continuous coral center stripe running along the full length of the band
   ctx.fillStyle = '#ff5c39';
-  ctx.fillRect(0, c.height * 0.4, c.width, c.height * 0.2);
+  ctx.fillRect(0, c.height * 0.38, c.width, c.height * 0.24);
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -384,29 +398,8 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
     };
   }, [lineGeo, lineMat, strapTex, frontTex, backTex]);
 
-  // Chain: fixed -> j1 -> j2 -> j3 (elastic spring + hard 1.8x rope cap) -> card (spherical joint)
-  useSpringJoint(fixed, j1, [
-    [0, 0, 0],
-    [0, 0, 0],
-    LANYARD_CONFIG.segmentRest,
-    LANYARD_CONFIG.springStiffness,
-    LANYARD_CONFIG.springDamping,
-  ]);
-  useSpringJoint(j1, j2, [
-    [0, 0, 0],
-    [0, 0, 0],
-    LANYARD_CONFIG.segmentRest,
-    LANYARD_CONFIG.springStiffness,
-    LANYARD_CONFIG.springDamping,
-  ]);
-  useSpringJoint(j2, j3, [
-    [0, 0, 0],
-    [0, 0, 0],
-    LANYARD_CONFIG.segmentRest,
-    LANYARD_CONFIG.springStiffness,
-    LANYARD_CONFIG.springDamping,
-  ]);
-
+  // Chain: fixed -> j1 -> j2 -> j3 (hard rope cap at 1.8x rest per segment, custom spring-damper forces below)
+  // Card hangs on a spherical joint so it swings and twists freely.
   useRopeJoint(fixed, j1, [[0, 0, 0], [0, 0, 0], SEG_MAX]);
   useRopeJoint(j1, j2, [[0, 0, 0], [0, 0, 0], SEG_MAX]);
   useRopeJoint(j2, j3, [[0, 0, 0], [0, 0, 0], SEG_MAX]);
@@ -415,6 +408,95 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
     [0, 0, 0],
     [0, LANYARD_CONFIG.cardAttachY, 0],
   ]);
+
+  // Pre-loaded progressive rubber spring-damper forces applied each exact Rapier physics step:
+  // - Holds card at exact resting length with ZERO gravity pre-sag
+  // - Pull builds gradually harder as each segment stretches toward 1.8x
+  // - Snaps back cleanly with 2-3 lively bounces on release
+  useBeforePhysicsStep(() => {
+    if (reducedMotion || !fixed.current || !j1.current || !j2.current || !j3.current) return;
+
+    const bodies = [fixed.current, j1.current, j2.current, j3.current];
+    const isDynamic = [false, true, true, true];
+    const gMag = Math.abs(LANYARD_CONFIG.gravity);
+    const segRest = LANYARD_CONFIG.segmentRest;
+    const maxSegStretch = segRest * (LANYARD_CONFIG.maxStretch - 1);
+
+    // Clear accumulated user forces before applying fresh step forces
+    for (let i = 1; i < bodies.length; i++) {
+      bodies[i].resetForces(false);
+    }
+
+    // Exact static weight supported by each segment (from bottom up)
+    const loadMasses = [
+      LANYARD_CONFIG.chainMass * 3 + LANYARD_CONFIG.cardMass, // fixed -> j1
+      LANYARD_CONFIG.chainMass * 2 + LANYARD_CONFIG.cardMass, // j1 -> j2
+      LANYARD_CONFIG.chainMass * 1 + LANYARD_CONFIG.cardMass, // j2 -> j3
+    ];
+
+    for (let i = 0; i < 3; i++) {
+      const a = bodies[i];
+      const b = bodies[i + 1];
+      const pa = a.translation();
+      const pb = b.translation();
+      const va = a.linvel();
+      const vb = b.linvel();
+
+      const dx = pb.x - pa.x;
+      const dy = pb.y - pa.y;
+      const dz = pb.z - pa.z;
+      const dist = Math.hypot(dx, dy, dz) || 1e-5;
+      const nx = dx / dist;
+      const ny = dy / dist;
+      const nz = dz / dist;
+
+      // Slack segment: gentle zero tension so band curves & sags freely
+      const stretch = dist - segRest;
+      const relVx = vb.x - va.x;
+      const relVy = vb.y - va.y;
+      const relVz = vb.z - va.z;
+      const relVAlong = relVx * nx + relVy * ny + relVz * nz;
+
+      let forceMag = 0;
+      if (stretch >= -0.04) {
+        // Preload holds the exact resting weight at stretch = 0 (zero rest sag!)
+        const preload = loadMasses[i] * gMag;
+        const posStretch = Math.max(0, stretch);
+        const norm = Math.min(1.5, posStretch / maxSegStretch);
+        // Progressive rubber hardening as segment nears 1.8x resting length
+        const elastic =
+          LANYARD_CONFIG.springStiffness *
+          posStretch *
+          (1 + norm * norm * LANYARD_CONFIG.rubberProgressive);
+        const damper = LANYARD_CONFIG.springDamping * relVAlong;
+        forceMag = Math.max(0, preload + elastic + damper);
+      }
+
+      if (forceMag > 0) {
+        const fx = -nx * forceMag;
+        const fy = -ny * forceMag;
+        const fz = -nz * forceMag;
+        if (isDynamic[i]) {
+          a.addForce({ x: -fx, y: -fy, z: -fz }, false);
+        }
+        if (isDynamic[i + 1]) {
+          b.addForce({ x: fx, y: fy, z: fz }, false);
+        }
+      }
+    }
+
+    // Soft lateral self-center on chain when idle so release snaps back smoothly
+    if (card.current && !dragged) {
+      const cardMass = LANYARD_CONFIG.cardMass;
+      const cp = card.current.translation();
+      const cv = card.current.linvel();
+      card.current.resetForces(false);
+      // Very gentle centering only on small residual horizontal sway
+      if (Math.hypot(cv.x, cv.y) < 12) {
+        card.current.addForce({ x: -cp.x * cardMass * 0.25, y: 0, z: 0 }, false);
+      }
+    }
+  });
 
   // Update cursor nicely
   useEffect(() => {
@@ -575,26 +657,31 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
       let tx = math.hit.x - math.grabOffset.x;
       let ty = math.hit.y - math.grabOffset.y;
 
-      // Keep card inside visible screen edges
-      const halfW = LANYARD_CONFIG.cardWidth * 0.45;
-      const halfH = LANYARD_CONFIG.cardHeight * 0.45;
+      // Keep card inside visible screen edges (generous bottom pull so 1.8x stretch never clips!)
+      const halfW = LANYARD_CONFIG.cardWidth * 0.46;
+      const halfH = LANYARD_CONFIG.cardHeight * 0.48;
       const minX = -viewport.width / 2 + halfW;
       const maxX = viewport.width / 2 - halfW;
-      const minY = state.camera.position.y - viewport.height / 2 + halfH;
+      const minY = state.camera.position.y - viewport.height / 2 + halfH + 0.08;
       const maxY = anchorY - LANYARD_CONFIG.cardAttachY * 0.5;
+
+      // Progressive rubber pull mapping (feels gradually tighter like rubber, no sudden wall)
+      const rawDx = tx;
+      const rawDy = ty + LANYARD_CONFIG.cardAttachY - anchorY;
+      const maxDist = REST_TOTAL * LANYARD_CONFIG.maxStretch;
+      const rawDist = Math.hypot(rawDx, rawDy);
+      if (rawDist > REST_TOTAL && rawDist > 1e-4) {
+        const span = maxDist - REST_TOTAL;
+        const norm = (rawDist - REST_TOTAL) / span;
+        // Soft tanh saturation smoothly approaches 1.8x resting length
+        const effDist = REST_TOTAL + span * Math.tanh(norm * 1.15);
+        const s = effDist / rawDist;
+        tx = rawDx * s;
+        ty = anchorY + rawDy * s - LANYARD_CONFIG.cardAttachY;
+      }
+
       tx = Math.max(minX, Math.min(maxX, tx));
       ty = Math.max(minY, Math.min(maxY, ty));
-
-      // Also cap distance from anchor at 1.8x resting length (matches rope joint)
-      const dx = tx;
-      const dy = ty + LANYARD_CONFIG.cardAttachY - anchorY;
-      const maxDist = REST_TOTAL * LANYARD_CONFIG.maxStretch;
-      const dist = Math.hypot(dx, dy);
-      if (dist > maxDist && dist > 1e-4) {
-        const s = maxDist / dist;
-        tx = dx * s;
-        ty = anchorY + dy * s - LANYARD_CONFIG.cardAttachY;
-      }
 
       // Smooth release velocity estimate
       const elapsed = Math.max(0.008, dt);
@@ -677,12 +764,15 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
 
     lineGeo.setPoints(math.curve.getPoints(LANYARD_CONFIG.curveSamples));
 
-    // Thin MeshLine smoothly as total chain length stretches beyond rest length
+    // Thin MeshLine down to ~60% width as total chain length stretches toward 1.8x
     const totalLen =
       math.v0.distanceTo(math.v1) + math.v1.distanceTo(math.v2) + math.v2.distanceTo(math.v3);
-    const stretchRatio = Math.max(0.92, totalLen / REST_TOTAL);
-    lineMat.lineWidth =
-      LANYARD_CONFIG.baseLineWidth / Math.pow(stretchRatio, LANYARD_CONFIG.thinExponent);
+    const stretchRatio = Math.max(0.95, totalLen / REST_TOTAL);
+    const widthFactor = Math.max(
+      LANYARD_CONFIG.minWidthFactor,
+      Math.min(1.02, 1 / Math.pow(stretchRatio, LANYARD_CONFIG.thinExponent))
+    );
+    lineMat.lineWidth = LANYARD_CONFIG.baseLineWidth * widthFactor;
   });
 
   const segmentProps = {
@@ -701,15 +791,15 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
         {/* Fixed anchor hidden above the top edge */}
         <RigidBody ref={fixed} position={[0, anchorY, 0]} {...segmentProps} type="fixed" />
 
-        {/* Three small dynamic chain bodies */}
+        {/* Three small dynamic chain bodies with explicit mass for exact preload */}
         <RigidBody ref={j1} position={[0, anchorY - sr, 0]} {...segmentProps}>
-          <BallCollider args={[0.1]} />
+          <BallCollider args={[0.1]} mass={LANYARD_CONFIG.chainMass} />
         </RigidBody>
         <RigidBody ref={j2} position={[0, anchorY - sr * 2, 0]} {...segmentProps}>
-          <BallCollider args={[0.1]} />
+          <BallCollider args={[0.1]} mass={LANYARD_CONFIG.chainMass} />
         </RigidBody>
         <RigidBody ref={j3} position={[0, anchorY - sr * 3, 0]} {...segmentProps}>
-          <BallCollider args={[0.1]} />
+          <BallCollider args={[0.1]} mass={LANYARD_CONFIG.chainMass} />
         </RigidBody>
 
         {/* Card rigid body attached via spherical joint */}
@@ -725,6 +815,7 @@ function Band({ flipped, onToggleFlip, resetSignal, reducedMotion, wakeSignalRef
               LANYARD_CONFIG.cardHeight / 2,
               LANYARD_CONFIG.cardThick / 2,
             ]}
+            mass={LANYARD_CONFIG.cardMass}
           />
 
           <group
@@ -921,7 +1012,7 @@ export default function LanyardCanvas(props: LanyardCanvasProps) {
     <Canvas
       dpr={Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2)}
       frameloop={props.inView ? 'always' : 'demand'}
-      camera={{ position: [0, 0.25, 11.4], fov: 48 }}
+      camera={{ position: [0, -0.35, 13.0], fov: 48 }}
       gl={{
         antialias: true,
         alpha: true,
